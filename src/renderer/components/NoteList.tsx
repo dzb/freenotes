@@ -292,7 +292,7 @@ export function NoteList({
         />
         <MenuSeparator />
         <MenuItem
-          label="最新优先"
+          label={sortBy === 'title' ? '标题降序' : '最新优先'}
           checked={sortDir === 'desc'}
           onSelect={() => {
             onSortChange(sortBy, 'desc');
@@ -300,7 +300,7 @@ export function NoteList({
           }}
         />
         <MenuItem
-          label="最早优先"
+          label={sortBy === 'title' ? '标题升序' : '最早优先'}
           checked={sortDir === 'asc'}
           onSelect={() => {
             onSortChange(sortBy, 'asc');

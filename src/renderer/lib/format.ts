@@ -47,9 +47,11 @@ export function countCharacters(text: string): number {
 export function countWords(text: string): number {
   const trimmed = text.trim();
   if (!trimmed) return 0;
-  const latin = trimmed.match(/[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*/g)?.length ?? 0;
-  const cjk = trimmed.match(/[\u3400-\u9fff\uf900-\ufaff]/g)?.length ?? 0;
-  return latin + cjk;
+  // Keep one count per Han character while allowing words in other scripts.
+  const han = /\p{Script=Han}/gu;
+  const characters = trimmed.match(han)?.length ?? 0;
+  const words = trimmed.replace(han, ' ').match(/[\p{L}\p{N}][\p{L}\p{N}\p{M}]*(?:['’-][\p{L}\p{N}][\p{L}\p{N}\p{M}]*)*/gu);
+  return characters + (words?.length ?? 0);
 }
 
 export function escapeHtml(value: string): string {

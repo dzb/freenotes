@@ -135,17 +135,17 @@ async function readData(): Promise<NotebookData | null> {
 function maybeBackupExistingFile(): void {
   const day = todayKey();
   if (backupDay === day) return;
-  backupDay = day;
   if (!database?.isInitialized()) return;
   try {
     const backupPath = path.join(backupDir, `notes-${day}.db`);
-    database.createSnapshot(backupPath);
+    if (!fs.existsSync(backupPath)) database.createSnapshot(backupPath);
     const entries = fs
       .readdirSync(backupDir)
       .filter((name) => /^notes-\d{4}-\d{2}-\d{2}\.db$/.test(name))
       .sort()
       .reverse();
     for (const name of entries.slice(10)) fs.rmSync(path.join(backupDir, name), { force: true });
+    backupDay = day;
   } catch (error) {
     console.error('[freenotes] Database backup failed:', error);
   }
@@ -165,6 +165,7 @@ function writeDataSync(data: unknown): SaveResult {
   if (!isNotebookData(data)) {
     return { ok: false, error: '数据格式无效，已取消保存。' };
   }
+  maybeBackupExistingFile();
   return database.save(data);
 }
 

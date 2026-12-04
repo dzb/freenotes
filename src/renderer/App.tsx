@@ -150,14 +150,10 @@ export default function App() {
     return notesForView;
   }, [searchedResults, notesForView]);
 
-  const visibleKey = visibleNotes.map((note) => note.id).join('|');
-
   useEffect(() => {
-    if (!ready) return;
-    const ids = visibleKey ? visibleKey.split('|') : [];
-    if (selectedNoteId && ids.includes(selectedNoteId)) return;
-    setSelectedNoteId(ids[0] ?? null);
-  }, [visibleKey, ready, selectedNoteId]);
+    if (!ready || visibleNotes.some((note) => note.id === selectedNoteId)) return;
+    setSelectedNoteId(visibleNotes[0]?.id ?? null);
+  }, [visibleNotes, ready, selectedNoteId]);
 
   const selectedNote = useMemo(
     () => data?.notes.find((note) => note.id === selectedNoteId) ?? null,
@@ -413,7 +409,7 @@ export default function App() {
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       const modifier = event.ctrlKey || event.metaKey;
-      if (!modifier || event.altKey || modalOpen) return;
+      if (!modifier || event.altKey || modalOpen || document.querySelector('[role="dialog"]')) return;
       const key = event.key.toLowerCase();
       // macOS uses the native menu as the single source of truth for these shortcuts.
       if (isMac && ['f', ',', 'w', 'q', 'n'].includes(key)) return;
@@ -449,10 +445,11 @@ export default function App() {
 
   useEffect(() => {
     return api.onMenuCommand((command) => {
+      if (modalOpen || document.querySelector('[role="dialog"]')) return;
       if (command === 'new-note') {
-        if (!modalOpen) createNewNote();
+        createNewNote();
       } else if (command === 'new-folder') {
-        if (!modalOpen) openNewFolderDialog();
+        openNewFolderDialog();
       } else if (command === 'focus-search') {
         focusSearch();
       } else if (command === 'open-preferences') {
@@ -488,7 +485,7 @@ export default function App() {
     : null;
   const folderToDelete = confirm?.kind === 'delete-folder' ? confirm.folder : null;
   const notesInDeletedFolder = folderToDelete
-    ? data?.notes.filter((note) => note.folderId === folderToDelete.id).length ?? 0
+    ? data?.notes.filter((note) => note.folderId === folderToDelete.id && note.deletedAt === null).length ?? 0
     : 0;
 
   if (!ready) {
@@ -635,7 +632,7 @@ export default function App() {
             setFolderError('');
           }}
           onKeyDown={(event) => {
-            if (event.key === 'Enter') {
+            if (event.key === 'Enter' && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) {
               event.preventDefault();
               handleCreateFolder();
             }

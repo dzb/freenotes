@@ -34,6 +34,12 @@ describe('text helpers', () => {
     expect(countWords('   ')).toBe(0);
   });
 
+  it('counts accented Latin, Cyrillic and supplementary Han characters', () => {
+    expect(countWords('naïve e\u0301lan')).toBe(2);
+    expect(countWords('письмо')).toBe(1);
+    expect(countWords('𠮷好')).toBe(2);
+  });
+
   it('strips rich text down to readable plain text', () => {
     const html = '<p>第一条</p><ul><li>项目 A</li><li>项目 B</li></ul><p><strong>结尾</strong></p>';
     expect(stripHtml(html)).toContain('第一条');
