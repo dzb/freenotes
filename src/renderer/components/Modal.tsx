@@ -25,13 +25,18 @@ export function Modal({
 }: ModalProps) {
   const cardRef = useRef<HTMLDivElement>(null);
 
+  const closeRef = useRef(onClose);
+  useEffect(() => {
+    closeRef.current = onClose;
+  }, [onClose]);
+
   useEffect(() => {
     if (!open) return;
     const previousActive = document.activeElement as HTMLElement | null;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && dismissible) {
         event.preventDefault();
-        onClose();
+        closeRef.current();
       }
       if (event.key === 'Tab' && cardRef.current) {
         const focusable = cardRef.current.querySelectorAll<HTMLElement>(
@@ -63,7 +68,7 @@ export function Modal({
       window.cancelAnimationFrame(frame);
       previousActive?.focus?.();
     };
-  }, [open, onClose, dismissible]);
+  }, [open, dismissible]);
 
   if (!open) return null;
 

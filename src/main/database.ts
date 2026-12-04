@@ -293,7 +293,6 @@ export class NotebookDatabase {
       fs.rmSync(tempPath, { force: true });
       const escapedPath = tempPath.replaceAll("'", "''");
       this.db.exec(`VACUUM INTO '${escapedPath}';`);
-      fs.rmSync(targetPath, { force: true });
       fs.renameSync(tempPath, targetPath);
     } catch (error) {
       try {

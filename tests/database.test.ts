@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NotebookDatabase } from '../src/main/database';
 import type { AttachmentRecord, NotebookData } from '../src/shared/types';
 
@@ -59,6 +59,23 @@ function sampleData(): NotebookData {
 }
 
 describe('NotebookDatabase', () => {
+  it('preserves a previous snapshot when replacement fails', () => {
+    const { db, dir } = makeDb();
+    db.save(sampleData());
+    const target = path.join(dir, 'previous.db');
+    db.createSnapshot(target);
+    const original = fs.readFileSync(target);
+    const rename = vi.spyOn(fs, 'renameSync').mockImplementationOnce(() => {
+      throw new Error('destination busy');
+    });
+    try {
+      expect(() => db.createSnapshot(target)).toThrow('destination busy');
+      expect(fs.readFileSync(target)).toEqual(original);
+    } finally {
+      rename.mockRestore();
+    }
+  });
+
   it('returns null before the first write', () => {
     const { db } = makeDb();
     expect(db.load()).toBeNull();

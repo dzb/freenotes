@@ -245,7 +245,7 @@ function NoteEditor({
     const text = from !== to ? editor.state.doc.textBetween(from, to, ' ') : '';
     setLinkUrl(existing || 'https://');
     setLinkLabel(text);
-    setHasSelection(from !== to);
+    setHasSelection(from !== to || Boolean(existing));
     setLinkError('');
     setLinkOpen(true);
   };
@@ -295,7 +295,7 @@ function NoteEditor({
   };
 
   const handleTitleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.key === 'Enter') {
+    if (event.key === 'Enter' && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) {
       event.preventDefault();
       editor?.commands.focus('start');
     }
@@ -607,7 +607,7 @@ function NoteEditor({
             setLinkError('');
           }}
           onKeyDown={(event) => {
-            if (event.key === 'Enter') {
+            if (event.key === 'Enter' && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) {
               event.preventDefault();
               applyLink();
             }

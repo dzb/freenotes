@@ -12,13 +12,13 @@ const PREVIEW_VERSION = '1.0.11-preview';
 const browserPlatform: AppPlatform = 'browser';
 
 function readBrowserData(): NotebookData | null {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return null;
-    return JSON.parse(raw) as NotebookData;
-  } catch {
-    return null;
+  const raw = localStorage.getItem(STORAGE_KEY);
+  if (raw === null) return null;
+  const data = JSON.parse(raw);
+  if (data?.version !== 1 || !Array.isArray(data.folders) || !Array.isArray(data.notes)) {
+    throw new Error('无法识别已保存的备忘录格式。');
   }
+  return data;
 }
 
 function writeBrowserData(data: NotebookData): SaveResult {
@@ -54,10 +54,7 @@ const browserApi: MacNotesApi = {
     dataPath: '浏览器预览模式（localStorage）',
     version: PREVIEW_VERSION,
   }),
-  save: async (data: NotebookData): Promise<SaveResult> => {
-    await new Promise((resolve) => setTimeout(resolve, 90));
-    return writeBrowserData(data);
-  },
+  save: async (data: NotebookData): Promise<SaveResult> => writeBrowserData(data),
   flush: (data: NotebookData): SaveResult => writeBrowserData(data),
   getInfo: async (): Promise<AppInfo> => ({
     version: PREVIEW_VERSION,
