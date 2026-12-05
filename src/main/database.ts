@@ -132,6 +132,18 @@ const FONT_SETTINGS_SCHEMA_SQL = `
   ALTER TABLE settings ADD COLUMN font_size INTEGER NOT NULL DEFAULT 14;
 `;
 
+function attachmentRecord(row: AttachmentRow): AttachmentRecord {
+  return {
+    id: row.id,
+    relativePath: row.relative_path,
+    fileName: row.file_name,
+    mimeType: row.mime_type,
+    byteSize: Number(row.byte_size),
+    sha256: row.sha256,
+    createdAt: Number(row.created_at),
+  };
+}
+
 function folderChanged(previous: NotebookData['folders'][number] | undefined, next: NotebookData['folders'][number]): boolean {
   return !previous || previous.name !== next.name || previous.createdAt !== next.createdAt;
 }
@@ -242,15 +254,14 @@ export class NotebookDatabase {
     const rows = this.db
       .prepare('SELECT id, relative_path, file_name, mime_type, byte_size, sha256, created_at FROM attachments ORDER BY created_at ASC, id ASC')
       .all() as unknown as AttachmentRow[];
-    return rows.map((row) => ({
-      id: row.id,
-      relativePath: row.relative_path,
-      fileName: row.file_name,
-      mimeType: row.mime_type,
-      byteSize: Number(row.byte_size),
-      sha256: row.sha256,
-      createdAt: Number(row.created_at),
-    }));
+    return rows.map(attachmentRecord);
+  }
+
+  getAttachmentById(id: string): AttachmentRecord | undefined {
+    const row = this.db
+      .prepare('SELECT id, relative_path, file_name, mime_type, byte_size, sha256, created_at FROM attachments WHERE id = ?')
+      .get(id) as unknown as AttachmentRow | undefined;
+    return row && attachmentRecord(row);
   }
 
   saveAttachments(attachments: AttachmentRecord[]): void {

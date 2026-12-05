@@ -104,9 +104,9 @@ async function setupPaths() {
     const current = database.load();
     if (current) {
       const migrated = await migrateNotebookInlineImages(current, attachmentStore);
-      const saved = database.save(migrated.data);
+      const records = new Map([...database.getAllAttachments(), ...migrated.attachments].map(item => [item.id, item]));
+      const saved = database.replace(migrated.data, [...records.values()]);
       if (!saved.ok) throw new Error(saved.error ?? '旧图片迁移到附件目录失败。');
-      database.saveAttachments(migrated.attachments);
     }
     database.markAttachmentMigrationComplete();
   }
@@ -236,7 +236,7 @@ async function restoreBackup(_currentData: NotebookData): Promise<RestoreResult>
 
     createRestoreSnapshot();
     const manifestAttachments = inspection ? await importBackupAttachments(inspection, attachmentStore) : [];
-    const inlineMigrated = await migrateNotebookInlineImages(imported, attachmentStore);
+    const inlineMigrated = await migrateNotebookInlineImages(imported, attachmentStore, manifestAttachments);
     const restored = inlineMigrated.data;
     const attachmentMap = new Map(
       [...manifestAttachments, ...inlineMigrated.attachments].map((attachment) => [
