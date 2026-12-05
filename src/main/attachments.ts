@@ -4,6 +4,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { net, protocol } from 'electron';
+import { parseFragment, type DefaultTreeAdapterTypes } from 'parse5';
 import type { AttachmentRecord, NotebookData } from '../shared/types';
 import type { NotebookDatabase } from './database';
 
@@ -28,8 +29,7 @@ const EXTENSION_MIMES: Record<string, string> = {
   webp: 'image/webp',
 };
 
-const DATA_URL_PATTERN = /data:(image\/[a-zA-Z0-9.+-]+);base64,([a-zA-Z0-9+/=\r\n]+)/g;
-const ASSET_URL_PATTERN = /freenotes-asset:\/\/([^"'\s<>]+)/g;
+const DATA_URL_PATTERN = /^data:(image\/[a-z0-9.+-]+);base64,([a-z0-9+/=\s]+)$/i;
 
 export function registerAttachmentScheme(): void {
   protocol.registerSchemesAsPrivileged([
@@ -59,21 +59,84 @@ export function assetUrlFor(relativePath: string): string {
   return `${ATTACHMENT_SCHEME}:///${relativePath.split('/').map(encodeURIComponent).join('/')}`;
 }
 
+interface UrlAttribute {
+  value: string;
+  start: number;
+  end: number;
+}
+
+function urlAttributes(html: string): UrlAttribute[] {
+  if (!/freenotes-asset:|data:image\//i.test(html)) return [];
+  const fragment = parseFragment(html, { sourceCodeLocationInfo: true });
+  const urls: UrlAttribute[] = [];
+  const visit = (node: DefaultTreeAdapterTypes.ChildNode) => {
+    if (!('tagName' in node)) return;
+    const name = node.tagName === 'img' ? 'src' : node.tagName === 'a' ? 'href' : undefined;
+    if (name) {
+      const attribute = node.attrs.find(attr => attr.name === name);
+      const location = node.sourceCodeLocation?.attrs?.[name];
+      if (attribute && location) {
+        const raw = html.slice(location.startOffset, location.endOffset);
+        const assignment = /^[^=]+=\s*/.exec(raw);
+        if (assignment) urls.push({
+          value: attribute.value.trim(),
+          start: location.startOffset + assignment[0].length,
+          end: location.endOffset,
+        });
+      }
+    }
+    for (const child of node.childNodes) visit(child);
+  };
+  for (const child of fragment.childNodes) visit(child);
+  return urls.sort((left, right) => left.start - right.start);
+}
+
+function replaceUrls(html: string, urls: UrlAttribute[], values: Map<string, string>): string {
+  let end = 0;
+  const pieces: string[] = [];
+  for (const url of urls) {
+    const replacement = values.get(url.value);
+    if (replacement === undefined) continue;
+    pieces.push(html.slice(end, url.start), '"', replacement.replaceAll('&', '&amp;').replaceAll('"', '&quot;'), '"');
+    end = url.end;
+  }
+  return pieces.join('') + html.slice(end);
+}
+
+function assetPath(value: string): string | undefined {
+  if (!value.toLowerCase().startsWith(ATTACHMENT_SCHEME + '://')) return;
+  try {
+    const url = new URL(value);
+    const relativePath = decodeURIComponent(url.hostname + url.pathname).replace(/^\/+/, '');
+    if (relativePath.startsWith('attachments/')) return relativePath;
+  } catch {
+    // Keep invalid attributes untouched.
+  }
+}
+
 export function referencedAttachmentPaths(html: string): Set<string> {
   const paths = new Set<string>();
-  for (const match of html.matchAll(ASSET_URL_PATTERN)) {
-    try {
-      const relativePath = decodeURIComponent(match[1]).replace(/^\/+/, '');
-      if (relativePath.startsWith('attachments/')) paths.add(relativePath);
-    } catch {
-      // Ignore malformed URLs; the editor will show a broken image.
-    }
+  for (const { value } of urlAttributes(html)) {
+    const relativePath = assetPath(value);
+    if (relativePath) paths.add(relativePath);
   }
   return paths;
 }
 
+export function replaceAssetPaths(html: string, aliases: Map<string, string>): string {
+  const urls = urlAttributes(html);
+  const replacements = new Map<string, string>();
+  for (const { value } of urls) {
+    const relativePath = assetPath(value);
+    const canonical = relativePath && aliases.get(relativePath);
+    if (canonical) replacements.set(value, assetUrlFor(canonical));
+  }
+  return replaceUrls(html, urls, replacements);
+}
+
 export class AttachmentStore {
   readonly attachmentsDir: string;
+  private pendingSaves = new Map<string, Promise<AttachmentRecord>>();
 
   constructor(
     private readonly userDataDir: string,
@@ -106,13 +169,7 @@ export class AttachmentStore {
       } finally {
         await handle.close();
       }
-      try {
-        await fsp.rename(tempPath, targetPath);
-      } catch (error) {
-        if (!fs.existsSync(targetPath)) throw error;
-        await fsp.rm(targetPath, { force: true });
-        await fsp.rename(tempPath, targetPath);
-      }
+      await fsp.rename(tempPath, targetPath);
     } catch (error) {
       await fsp.rm(tempPath, { force: true }).catch(() => undefined);
       throw error;
@@ -123,9 +180,7 @@ export class AttachmentStore {
     return this.database.getAllAttachments();
   }
 
-  async ensureAttachmentRecord(relativePath: string): Promise<AttachmentRecord> {
-    const existing = this.database.getAllAttachments().find((attachment) => attachment.relativePath === relativePath);
-    if (existing) return existing;
+  async describeUnindexedAttachment(relativePath: string): Promise<AttachmentRecord> {
     const filePath = this.resolveRelativePath(relativePath);
     const data = await fsp.readFile(filePath);
     const sha256 = createHash('sha256').update(data).digest('hex');
@@ -138,86 +193,95 @@ export class AttachmentStore {
       sha256,
       createdAt: Date.now(),
     };
-    this.database.saveAttachments([attachment]);
     return attachment;
   }
 
-  async saveBuffer(data: Uint8Array, fileName: string, mimeType: string): Promise<AttachmentRecord> {
+  private makeRecord(data: Uint8Array, fileName: string, mimeType: string): AttachmentRecord {
     if (!mimeType.startsWith('image/')) throw new Error('只支持图片附件。');
-    if (data.byteLength === 0) throw new Error('附件内容为空。');
-
+    if (!data.byteLength) throw new Error('附件内容为空。');
     const sha256 = createHash('sha256').update(data).digest('hex');
     const extension = extensionForMime(mimeType, fileName);
-    const relativePath = `attachments/${sha256.slice(0, 2)}/${sha256}.${extension}`;
-    const targetPath = this.resolveRelativePath(relativePath);
-
-    let shouldWrite = true;
-    if (fs.existsSync(targetPath)) {
-      try {
-        const existing = await fsp.readFile(targetPath);
-        shouldWrite = createHash('sha256').update(existing).digest('hex') !== sha256;
-      } catch {
-        shouldWrite = true;
-      }
-    }
-    if (shouldWrite) await this.writeBufferAtomically(targetPath, data);
-
-    const attachment: AttachmentRecord = {
+    return {
       id: sha256,
-      relativePath,
+      relativePath: `attachments/${sha256.slice(0, 2)}/${sha256}.${extension}`,
       fileName: fileName.replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_').trim() || `image.${extension}`,
       mimeType,
       byteSize: data.byteLength,
       sha256,
       createdAt: Date.now(),
     };
-    this.database.saveAttachments([attachment]);
-    return attachment;
   }
 
-  async migrateInlineImages(html: string): Promise<{ html: string; attachments: AttachmentRecord[] }> {
-    const matches = [...html.matchAll(DATA_URL_PATTERN)];
-    if (matches.length === 0) return { html, attachments: [] };
+  async stageAttachment(record: AttachmentRecord, data: Uint8Array, repairExisting = false): Promise<void> {
+    if (record.id !== record.sha256 || data.byteLength !== record.byteSize ||
+        createHash('sha256').update(data).digest('hex') !== record.sha256) {
+      throw new Error('附件内容与索引不符。');
+    }
+    const targetPath = this.resolveRelativePath(record.relativePath);
+    try {
+      const existing = await fsp.readFile(targetPath);
+      if (createHash('sha256').update(existing).digest('hex') === record.sha256) return;
+      if (!repairExisting) throw new Error('现有附件文件与待保存的内容不一致。');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    await this.writeBufferAtomically(targetPath, data);
+  }
 
+  async saveBuffer(data: Uint8Array, fileName: string, mimeType: string): Promise<AttachmentRecord> {
+    const candidate = this.makeRecord(data, fileName, mimeType);
+    const pending = this.pendingSaves.get(candidate.id);
+    if (pending) return pending;
+    const record = this.database.getAttachmentById(candidate.id) ?? candidate;
+    const save = this.stageAttachment(record, data, true).then(() => {
+      this.database.saveAttachments([record]);
+      return record;
+    });
+    this.pendingSaves.set(record.id, save);
+    try {
+      return await save;
+    } finally {
+      this.pendingSaves.delete(record.id);
+    }
+  }
+
+  async migrateInlineImages(
+    html: string,
+    known = new Map(this.listAttachments().map(record => [record.id, record])),
+  ): Promise<{ html: string; attachments: AttachmentRecord[] }> {
+    const urls = urlAttributes(html);
     const replacements = new Map<string, string>();
-    const attachments: AttachmentRecord[] = [];
-    for (const match of matches) {
-      const dataUrl = match[0];
-      if (replacements.has(dataUrl)) continue;
-      try {
-        const mimeType = match[1];
-        const bytes = Buffer.from(match[2].replace(/\s+/g, ''), 'base64');
-        if (bytes.length === 0) continue;
-        const attachment = await this.saveBuffer(bytes, `image.${extensionForMime(mimeType, '')}`, mimeType);
-        replacements.set(dataUrl, assetUrlFor(attachment.relativePath));
-        attachments.push(attachment);
-      } catch (error) {
-        console.warn('[freenotes] Skipped invalid inline image during migration:', error);
-      }
+    const attachments = new Map<string, AttachmentRecord>();
+    for (const { value } of urls) {
+      if (replacements.has(value)) continue;
+      const match = DATA_URL_PATTERN.exec(value);
+      if (!match) continue;
+      const mimeType = match[1].toLowerCase();
+      const bytes = Buffer.from(match[2], 'base64');
+      if (!bytes.length) continue;
+      const candidate = this.makeRecord(bytes, `image.${extensionForMime(mimeType, '')}`, mimeType);
+      const record = known.get(candidate.id) ?? candidate;
+      await this.stageAttachment(record, bytes);
+      known.set(record.id, record);
+      attachments.set(record.id, record);
+      replacements.set(value, assetUrlFor(record.relativePath));
     }
-
-    let migratedHtml = html;
-    for (const [dataUrl, assetUrl] of replacements) {
-      migratedHtml = migratedHtml.split(dataUrl).join(assetUrl);
-    }
-    return { html: migratedHtml, attachments };
+    return { html: replaceUrls(html, urls, replacements), attachments: [...attachments.values()] };
   }
 
   async inlineAssets(html: string): Promise<string> {
+    const urls = urlAttributes(html);
+    const byPath = new Map(this.listAttachments().map(record => [record.relativePath, record]));
     const replacements = new Map<string, string>();
-    for (const match of html.matchAll(ASSET_URL_PATTERN)) {
-      if (replacements.has(match[0])) continue;
-      const relativePath = decodeURIComponent(match[1]).replace(/^\/+/, '');
+    for (const { value } of urls) {
+      const relativePath = assetPath(value);
+      if (!relativePath || replacements.has(value)) continue;
       const filePath = this.resolveRelativePath(relativePath);
       const data = await fsp.readFile(filePath);
-      const mimeType = mimeTypeForPath(filePath);
-      replacements.set(match[0], `data:${mimeType};base64,${data.toString('base64')}`);
+      const mimeType = byPath.get(relativePath)?.mimeType ?? mimeTypeForPath(filePath);
+      replacements.set(value, `data:${mimeType};base64,${data.toString('base64')}`);
     }
-    let inlined = html;
-    for (const [assetUrl, dataUrl] of replacements) {
-      inlined = inlined.split(assetUrl).join(dataUrl);
-    }
-    return inlined;
+    return replaceUrls(html, urls, replacements);
   }
 }
 
@@ -238,11 +302,13 @@ export function registerAttachmentProtocol(store: AttachmentStore): void {
 export async function migrateNotebookInlineImages(
   data: NotebookData,
   store: AttachmentStore,
+  restoredAttachments: AttachmentRecord[] = [],
 ): Promise<{ data: NotebookData; attachments: AttachmentRecord[] }> {
+  const known = new Map([...store.listAttachments(), ...restoredAttachments].map(record => [record.id, record]));
   const attachmentMap = new Map<string, AttachmentRecord>();
   const notes = [];
   for (const note of data.notes) {
-    const migrated = await store.migrateInlineImages(note.content);
+    const migrated = await store.migrateInlineImages(note.content, known);
     notes.push({ ...note, content: migrated.html });
     for (const attachment of migrated.attachments) {
       attachmentMap.set(attachment.relativePath, attachment);

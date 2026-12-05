@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { app, BrowserWindow, dialog } from 'electron';
@@ -9,7 +9,7 @@ import * as yauzl from 'yauzl';
 import { ZipFile } from 'yazl';
 import type { AttachmentRecord, FileExportResult, FreeNotesBackupV2, NotebookData } from '../shared/types';
 import { isNotebookData } from '../shared/backup';
-import { AttachmentStore, referencedAttachmentPaths } from './attachments';
+import { AttachmentStore, referencedAttachmentPaths, replaceAssetPaths } from './attachments';
 
 const MANIFEST_NAME = 'backup.json';
 
@@ -52,35 +52,62 @@ async function showSaveDialog(defaultFileName: string): Promise<string | null> {
   return result.canceled || !result.filePath ? null : result.filePath;
 }
 
+async function* checkedAttachmentBytes(filePath: string, attachment: AttachmentRecord) {
+  const hash = createHash('sha256');
+  let length = 0;
+  for await (const chunk of fs.createReadStream(filePath)) {
+    hash.update(chunk);
+    length += chunk.length;
+    yield chunk;
+  }
+  if (length !== attachment.byteSize || hash.digest('hex') !== attachment.sha256) {
+    throw new Error(`备份附件内容已改变：${attachment.relativePath}`);
+  }
+}
+
 async function writeZip(outputPath: string, backup: FreeNotesBackupV2, attachments: AttachmentRecord[], store: AttachmentStore): Promise<void> {
-  const tempPath = `${outputPath}.${process.pid}.${Date.now()}.tmp`;
+  const tempPath = `${outputPath}.${randomUUID()}.tmp`;
   const zip = new ZipFile();
+  const output = zip.outputStream as Readable;
+  let source: Readable | undefined;
+  zip.on('error', error => output.destroy(error));
   try {
     zip.addBuffer(Buffer.from(JSON.stringify(backup)), MANIFEST_NAME, {
       mtime: new Date(),
       mode: 0o600,
     });
     for (const attachment of attachments) {
-      const attachmentPath = store.resolveRelativePath(attachment.relativePath);
-      if (!fs.existsSync(attachmentPath)) throw new Error(`备份附件缺失：${attachment.relativePath}`);
-      zip.addFile(attachmentPath, attachment.relativePath, {
+      const filePath = store.resolveRelativePath(attachment.relativePath);
+      zip.addReadStreamLazy(attachment.relativePath, {
         mtime: new Date(attachment.createdAt),
         mode: 0o600,
+      }, ready => {
+        source = Readable.from(checkedAttachmentBytes(filePath, attachment));
+        source.on('error', error => output.destroy(error));
+        ready(null, source);
       });
     }
     zip.end();
-    await pipeline(zip.outputStream as unknown as Readable, fs.createWriteStream(tempPath, { mode: 0o600 }));
-    try {
-      await fsp.rename(tempPath, outputPath);
-    } catch (error) {
-      if (!fs.existsSync(outputPath)) throw error;
-      await fsp.rm(outputPath, { force: true });
-      await fsp.rename(tempPath, outputPath);
-    }
-  } catch (error) {
+    await pipeline(output, fs.createWriteStream(tempPath, { mode: 0o600, flags: 'wx' }));
+    await fsp.rename(tempPath, outputPath);
+  } finally {
+    source?.destroy();
     await fsp.rm(tempPath, { force: true }).catch(() => undefined);
-    throw error;
   }
+}
+
+// Older databases could store identical image bytes under multiple extensions.
+function canonicalizeAttachmentPaths(data: NotebookData, attachments: AttachmentRecord[]) {
+  const records = new Map<string, AttachmentRecord>();
+  const aliases = new Map<string, string>();
+  for (const record of attachments) {
+    const canonical = records.get(record.id);
+    if (!canonical) records.set(record.id, record);
+    else if (canonical.relativePath !== record.relativePath) aliases.set(record.relativePath, canonical.relativePath);
+  }
+  if (!aliases.size) return { data, attachments };
+  const notes = data.notes.map(note => ({ ...note, content: replaceAssetPaths(note.content, aliases) }));
+  return { data: { ...data, notes }, attachments: [...records.values()] };
 }
 
 export async function exportBackupBundle(data: NotebookData, store: AttachmentStore): Promise<FileExportResult> {
@@ -97,19 +124,22 @@ export async function exportBackupBundle(data: NotebookData, store: AttachmentSt
     }
 
     const attachments: AttachmentRecord[] = [];
+    const unindexed: AttachmentRecord[] = [];
     for (const relativePath of [...referenced].sort()) {
-      attachments.push(available.get(relativePath) ?? (await store.ensureAttachmentRecord(relativePath)));
+      const indexed = available.get(relativePath);
+      if (indexed) attachments.push(indexed);
+      else unindexed.push(await store.describeUnindexedAttachment(relativePath));
     }
+    const canonical = canonicalizeAttachmentPaths(data, [...attachments, ...unindexed]);
 
     const backup: FreeNotesBackupV2 = {
       format: 'freenotes-backup',
       formatVersion: 2,
       appVersion: app.getVersion(),
       exportedAt: Date.now(),
-      data,
-      attachments,
+      ...canonical,
     };
-    await writeZip(outputPath, backup, attachments, store);
+    await writeZip(outputPath, backup, backup.attachments, store);
     return { ok: true, filePath: outputPath };
   } catch (error) {
     console.error('[freenotes] Backup bundle export failed:', error);
@@ -231,7 +261,7 @@ export async function readBackupBundle(zipPath: string): Promise<BackupInspectio
       if (digest !== record.sha256) throw new Error('备份附件校验失败。');
     }
 
-    return { data: raw.data, attachments: raw.attachments, tempDir };
+    return { ...canonicalizeAttachmentPaths(raw.data, raw.attachments), tempDir };
   } catch (error) {
     await fsp.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
     throw error;
@@ -242,15 +272,12 @@ export async function importBackupAttachments(
   inspection: BackupInspection,
   store: AttachmentStore,
 ): Promise<AttachmentRecord[]> {
-  const attachments: AttachmentRecord[] = [];
   for (const record of inspection.attachments) {
-    const extractedPath = path.join(inspection.tempDir, record.relativePath);
-    const data = await fsp.readFile(extractedPath);
-    const saved = await store.saveBuffer(data, record.fileName, record.mimeType);
-    if (saved.relativePath !== record.relativePath) throw new Error('备份附件索引与文件不匹配。');
-    attachments.push(saved);
+    const data = await fsp.readFile(path.join(inspection.tempDir, record.relativePath));
+    await store.stageAttachment(record, data);
   }
-  return attachments;
+  // The caller publishes the manifest and the restored notes in one SQLite transaction.
+  return inspection.attachments;
 }
 
 export async function cleanupBackupInspection(inspection: BackupInspection): Promise<void> {

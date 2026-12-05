@@ -91,7 +91,7 @@ export function extractNotebookData(value: unknown): NotebookData {
 export function parseBackupContent(raw: string): NotebookData {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(raw);
+    parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
   } catch {
     throw new Error('备份文件不是有效的 JSON。');
   }

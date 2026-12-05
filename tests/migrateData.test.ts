@@ -42,3 +42,17 @@ describe('legacy data migration', () => {
     expect(fs.readFileSync(path.join(current, 'notes-data.json'), 'utf8')).toBe('current');
   });
 });
+
+it('retries unfinished backup copying after a migration fails', () => {
+  const legacy = makeDir('legacy');
+  const current = makeDir('current');
+  fs.writeFileSync(path.join(legacy, 'notes-data.json'), 'current notebook');
+  fs.mkdirSync(path.join(legacy, 'backups'));
+  fs.writeFileSync(path.join(legacy, 'backups', 'earlier.json'), 'earlier notebook');
+  const dest = path.join(current, 'backups');
+  fs.writeFileSync(dest, 'temporarily occupied');
+  expect(() => migrateLegacyData(current, legacy)).toThrow();
+  fs.unlinkSync(dest);
+  migrateLegacyData(current, legacy);
+  expect(fs.readFileSync(path.join(dest, 'earlier.json'), 'utf8')).toBe('earlier notebook');
+});

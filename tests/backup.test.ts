@@ -79,3 +79,16 @@ describe('export file names', () => {
     expect(sanitizeExportName('CON', 'fallback')).toBe('_CON');
   });
 });
+
+it('imports UTF-8 JSON backups with a byte order mark', () => {
+  expect(parseBackupContent('\uFEFF' + JSON.stringify(data))).toEqual(data);
+});
+
+it('protects Windows device names followed by extensions', () => {
+  expect(sanitizeExportName('CON.txt', 'note')).toBe('_CON.txt');
+});
+
+it('keeps complete Unicode characters at the suggested filename length boundary', () => {
+  const name = sanitizeExportName('a'.repeat(79) + '😀more', 'note');
+  expect(name).toBe('a'.repeat(79));
+});

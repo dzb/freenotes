@@ -22,7 +22,6 @@ export function migrateLegacyData(newDir: string, legacyDir: string): MigrationR
   }
 
   fs.mkdirSync(newDir, { recursive: true });
-  fs.copyFileSync(legacyDataPath, newDataPath);
 
   const legacyBackupDir = path.join(legacyDir, 'backups');
   const newBackupDir = path.join(newDir, 'backups');
@@ -36,5 +35,7 @@ export function migrateLegacyData(newDir: string, legacyDir: string): MigrationR
     }
   }
 
+  // The notebook is the completion marker. A failed backup copy can be retried.
+  fs.copyFileSync(legacyDataPath, newDataPath, fs.constants.COPYFILE_EXCL);
   return { migrated: true, source: legacyDir };
 }
